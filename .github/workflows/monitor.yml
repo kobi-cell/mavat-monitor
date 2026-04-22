@@ -1,0 +1,49 @@
+name: Mavat Monitor
+
+on:
+  schedule:
+    # Runs every day at 05:00 UTC (≈ 08:00 Israel time).
+    # The script decides: send "change" mail on diff, weekly "no change" mail on Sunday.
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          playwright install --with-deps chromium
+
+      - name: Run monitor
+        env:
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          SMTP_FROM: ${{ secrets.SMTP_FROM }}
+        run: python monitor.py
+
+      - name: Commit updated state
+        run: |
+          if ! git diff --quiet last_state.json; then
+            git config user.name  "mavat-monitor-bot"
+            git config user.email "mavat-monitor-bot@users.noreply.github.com"
+            git add last_state.json
+            git commit -m "chore: update last_state.json"
+            git push
+          else
+            echo "last_state.json unchanged"
+          fi
