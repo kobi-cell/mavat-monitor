@@ -29,10 +29,15 @@ CATEGORIES = ["החלטות", "פרוטוקולים", "סדר יום"]
 
 def fetch_state() -> dict[str, Any]:
     """Load the page, wait for it to settle, extract the three blocks."""
+    launch_kwargs: dict[str, Any] = {"headless": True}
+    exe = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE")
+    if exe:
+        launch_kwargs["executable_path"] = exe
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(**launch_kwargs)
         context = browser.new_context(
             locale="he-IL",
+            ignore_https_errors=True,
             user_agent=(
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                 "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
