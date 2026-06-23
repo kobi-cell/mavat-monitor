@@ -39,7 +39,10 @@ def fetch_state() -> dict[str, Any]:
             ),
         )
         page = context.new_page()
-        page.goto(URL, wait_until="domcontentloaded", timeout=60_000)
+        try:
+            page.goto(URL, wait_until="domcontentloaded", timeout=120_000)
+        except Exception:
+            page.goto(URL, wait_until="commit", timeout=120_000)
         try:
             page.wait_for_load_state("networkidle", timeout=30_000)
         except Exception:
