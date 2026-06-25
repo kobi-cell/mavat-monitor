@@ -1,10 +1,47 @@
 {
   "status": null,
   "documents": {
-    "החלטות": [],
+    "החלטות": [
+      {
+        "title": "דרום",
+        "href": ""
+      },
+      {
+        "title": "צפיה בתוכנית\nבאתר XPLAN",
+        "href": ""
+      },
+      {
+        "title": "הוראות\nהתכנית",
+        "href": ""
+      },
+      {
+        "title": "תשריט\nהתכנית",
+        "href": ""
+      },
+      {
+        "title": "אודות האתר",
+        "href": ""
+      },
+      {
+        "title": "תנאי שימוש",
+        "href": "https://www.gov.il/he/general/terms_of_use"
+      },
+      {
+        "title": "הצהרת נגישות",
+        "href": "https://www.gov.il/he/Departments/General/accessibility_arrangements"
+      },
+      {
+        "title": "מה חדש",
+        "href": "https://www.gov.il/he/pages/plan-info-site"
+      },
+      {
+        "title": "כתבו לנו",
+        "href": "https://www.gov.il/he/pages/general_support_guide"
+      }
+    ],
     "פרוטוקולים": [],
     "סדר יום": []
   },
-  "last_update": null,
-  "fetched_at": null
+  "last_update": "03/12/2023",
+  "fetched_at": "2026-06-25T06:09:18Z"
 }
