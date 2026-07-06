@@ -1,8 +1,11 @@
-"""Monitor a Mavat (Israeli urban planning) page for changes.
+"""Monitor a Mavat (Israeli urban planning) plan page for changes.
 
-Fetches the page with a headless browser, extracts status / documents /
-last-update date, compares against last_state.json, and emails on change.
-Also sends a weekly "no change" email on Sunday mornings.
+The Mavat SV4 page is an Angular SPA — scraping its DOM text is fragile (nav and
+footer links leak into the result). Instead we load the page with a headless
+browser and capture the SPA's OWN backend response (/rest/api/SV4/1?mid=...),
+which is clean JSON: status, edition date, and per-category document lists.
+Diffs against last_state.json and emails on change; weekly "no change" email on
+Sunday mornings.
 """
 
 from __future__ import annotations
@@ -23,12 +26,11 @@ from playwright.sync_api import sync_playwright
 URL = "https://mavat.iplan.gov.il/SV4/1/99005326980/310"
 PLAN_LABEL = "תתל/140"
 STATE_FILE = Path(__file__).parent / "last_state.json"
-RECIPIENT = "kobi@workies.co.il"
-CATEGORIES = ["החלטות", "פרוטוקולים", "סדר יום"]
+DEFAULT_RECIPIENT = "kobi@workies.co.il"  # override with MAIL_TO
 
 
-def fetch_state() -> dict[str, Any]:
-    """Load the page, wait for it to settle, extract the three blocks."""
+def fetch_api_payload() -> dict[str, Any]:
+    """Open the plan page and capture the SPA's SV4 JSON (passes bot protection)."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(
@@ -39,118 +41,65 @@ def fetch_state() -> dict[str, Any]:
             ),
         )
         page = context.new_page()
-        page.goto(URL, wait_until="domcontentloaded", timeout=60_000)
-        try:
-            page.wait_for_load_state("networkidle", timeout=30_000)
-        except Exception:
-            pass
-        page.wait_for_timeout(5_000)
-        html = page.content()
-        data = page.evaluate(
-            """() => {
-                const text = document.body ? document.body.innerText : "";
-                const links = Array.from(document.querySelectorAll("a"))
-                    .map(a => ({ text: (a.innerText || "").trim(), href: a.href }))
-                    .filter(l => l.text);
-                return { text, links };
-            }"""
-        )
+        with page.expect_response(
+            lambda r: "/rest/api/SV4/1" in r.url and r.status == 200,
+            timeout=60_000,
+        ) as resp_info:
+            page.goto(URL, wait_until="domcontentloaded", timeout=60_000)
+        data = resp_info.value.json()
         browser.close()
+    if not isinstance(data, dict) or "planDetails" not in data:
+        raise RuntimeError("תשובת ה-API של מבא\"ת לא בפורמט הצפוי (אין planDetails)")
+    return data
 
-    return extract_blocks(data["text"], data["links"], html)
+
+def _doc_list(data: dict[str, Any], keys: list[str]) -> list[str]:
+    """Flatten document rows from the given arrays into 'name (date)' strings."""
+    out: list[str] = []
+    for key in keys:
+        for row in data.get(key) or []:
+            name = (row.get("DOC_NAME") or "").strip()
+            date = (row.get("EDITING_DATE") or row.get("INTERNAL_OPEN_DATE") or "").strip()
+            if name:
+                out.append(f"{name} ({date})" if date else name)
+    return sorted(set(out))
 
 
-def extract_blocks(text: str, links: list[dict[str, str]], html: str) -> dict[str, Any]:
-    """Pull status, documents per category, and last-update date out of the page."""
-    status = _find_status(text)
-    last_update = _find_last_update(text)
-    documents = _group_documents_by_category(text, links)
-
-    return {
-        "status": status,
-        "documents": documents,
-        "last_update": last_update,
+def state_from_api(data: dict[str, Any]) -> dict[str, Any]:
+    """Reduce the SV4 payload to the fields worth monitoring."""
+    pd = data.get("planDetails") or {}
+    documents = {
+        "מסמכי התכנית": _doc_list(data, ["rsPlanDocs", "rsPlanDocsGen", "rsPlanDocsAdd", "rsTasrit", "rsInstructions"]),
+        "נוסחי פרסום": _doc_list(data, ["rsPubDocs"]),
+        "מסמכי ישיבות (החלטות/פרוטוקולים)": _doc_list(data, ["rsMeetingsDocs"]),
+        "פרסומים": sorted(
+            {
+                f"{(r.get('LIS_DESC') or '').strip()} ({(r.get('EIS_DATE') or '').strip()})"
+                for r in data.get("rsInternet") or []
+                if (r.get("LIS_DESC") or "").strip()
+            }
+        ),
+        "ישיבות ועדה": sorted(
+            {
+                f"{(r.get('COMMITTE_NAME') or '').strip()} — ישיבה {r.get('MEETING_NO')} ({(r.get('MEETING_DATE') or '').strip()})"
+                for r in data.get("rsDes") or []
+                if (r.get("COMMITTE_NAME") or "").strip()
+            }
+        ),
+        "התנגדויות": sorted(
+            {
+                (r.get("OPP_NAME") or r.get("DOC_NAME") or json.dumps(r, ensure_ascii=False)[:80]).strip()
+                for r in data.get("rsOppositions") or []
+            }
+        ),
     }
-
-
-def _find_status(text: str) -> str | None:
-    # Look for a line that contains a status keyword. Mavat surfaces the status
-    # near the top of the page under a label like "סטטוס" or "מצב התוכנית".
-    keywords = ["הופקד", "בבדיקה", "אושרה", "אושר", "פורסם", "מתוכנן", "בטיפול", "בהכנה"]
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    for i, line in enumerate(lines):
-        if any(k in line for k in ("סטטוס", "מצב התוכנית", "מצב סטטוטורי")):
-            # Status value is usually on the same line after ":" or on the next line.
-            parts = line.split(":", 1)
-            if len(parts) == 2 and parts[1].strip():
-                return parts[1].strip()
-            if i + 1 < len(lines):
-                return lines[i + 1]
-        if any(k == line or line.startswith(k) for k in keywords):
-            return line
-    return None
-
-
-def _find_last_update(text: str) -> str | None:
-    import re
-
-    patterns = [
-        r"תאריך עדכון[^:]*:\s*([0-9./-]+)",
-        r"עודכן[^:]*:\s*([0-9./-]+)",
-        r"עדכון אחרון[^:]*:\s*([0-9./-]+)",
-    ]
-    for pat in patterns:
-        m = re.search(pat, text)
-        if m:
-            return m.group(1).strip()
-    # Fallback: any dd/mm/yyyy near an "עדכון" word.
-    m = re.search(r"עדכון[^0-9]{0,30}(\d{1,2}[./-]\d{1,2}[./-]\d{2,4})", text)
-    if m:
-        return m.group(1)
-    return None
-
-
-def _group_documents_by_category(
-    text: str, links: list[dict[str, str]]
-) -> dict[str, list[dict[str, str]]]:
-    """Return {category: [{title, href}, ...]}.
-
-    Splits the page text by category headers and collects links whose text
-    appears inside each section.
-    """
-    lines = text.splitlines()
-    sections: dict[str, list[str]] = {c: [] for c in CATEGORIES}
-    current: str | None = None
-    for line in lines:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        matched = None
-        for c in CATEGORIES:
-            if stripped == c or stripped.startswith(c):
-                matched = c
-                break
-        if matched:
-            current = matched
-            continue
-        # Stop collecting if we hit another header-looking line.
-        if current and len(stripped) < 2:
-            continue
-        if current:
-            sections[current].append(stripped)
-
-    result: dict[str, list[dict[str, str]]] = {c: [] for c in CATEGORIES}
-    for category, section_lines in sections.items():
-        seen = set()
-        section_blob = "\n".join(section_lines)
-        for link in links:
-            title = link["text"]
-            if not title or title in seen:
-                continue
-            if title in section_blob:
-                result[category].append({"title": title, "href": link["href"]})
-                seen.add(title)
-    return result
+    return {
+        "plan": {"name": (pd.get("E_NAME") or "").strip(), "number": (pd.get("NUMB") or "").strip()},
+        "status": (data.get("shortStatus") or data.get("mainStatus") or "").strip() or None,
+        "status_date": (data.get("statusDate") or "").strip() or None,
+        "last_update": (pd.get("EDITION_DATE") or "").strip() or None,
+        "documents": documents,
+    }
 
 
 def load_last_state() -> dict[str, Any] | None:
@@ -173,47 +122,55 @@ def diff_state(old: dict[str, Any] | None, new: dict[str, Any]) -> list[str]:
     """Return a human-readable list of what changed, in Hebrew."""
     if old is None:
         return ["ריצה ראשונה — נשמר מצב התחלתי."]
+    if "plan" not in old:
+        # State written by the old DOM-scraping version — establish a new baseline.
+        return ["המוניטור שודרג לקריאת ה-API הרשמי של מבא\"ת — נשמר מצב בסיס חדש (ראו 'מצב נוכחי')."]
     changes: list[str] = []
     if old.get("status") != new.get("status"):
+        changes.append(f"סטטוס השתנה: '{old.get('status')}' → '{new.get('status')}'")
+    if old.get("status_date") != new.get("status_date"):
         changes.append(
-            f"סטטוס השתנה: '{old.get('status')}' → '{new.get('status')}'"
+            f"תאריך סטטוס השתנה: '{old.get('status_date')}' → '{new.get('status_date')}'"
         )
     if old.get("last_update") != new.get("last_update"):
         changes.append(
-            f"תאריך עדכון אחרון השתנה: "
-            f"'{old.get('last_update')}' → '{new.get('last_update')}'"
+            f"תאריך גרסה/עדכון השתנה: '{old.get('last_update')}' → '{new.get('last_update')}'"
         )
     old_docs = old.get("documents") or {}
     new_docs = new.get("documents") or {}
-    for category in CATEGORIES:
-        old_titles = {d["title"] for d in old_docs.get(category, [])}
-        new_titles = {d["title"] for d in new_docs.get(category, [])}
+    for category in sorted(set(old_docs) | set(new_docs)):
+        old_titles = set(old_docs.get(category, []))
+        new_titles = set(new_docs.get(category, []))
         added = new_titles - old_titles
         removed = old_titles - new_titles
         if added:
-            changes.append(f"נוספו מסמכים בקטגוריה '{category}': " + ", ".join(sorted(added)))
+            changes.append(f"נוספו בקטגוריה '{category}': " + ", ".join(sorted(added)))
         if removed:
-            changes.append(
-                f"הוסרו מסמכים בקטגוריה '{category}': " + ", ".join(sorted(removed))
-            )
+            changes.append(f"הוסרו בקטגוריה '{category}': " + ", ".join(sorted(removed)))
     return changes
 
 
+def _current_state_lines(state: dict[str, Any]) -> list[str]:
+    plan = state.get("plan") or {}
+    lines = [
+        "מצב נוכחי:",
+        f"- תוכנית: {plan.get('number') or PLAN_LABEL} — {plan.get('name') or ''}".rstrip(" —"),
+        f"- סטטוס: {state.get('status') or 'לא זוהה'} ({state.get('status_date') or '—'})",
+        f"- תאריך גרסה/עדכון: {state.get('last_update') or 'לא זוהה'}",
+    ]
+    for category, docs in (state.get("documents") or {}).items():
+        lines.append(f"- {category}: {len(docs)}")
+    return lines
+
+
 def format_change_email(changes: list[str], new: dict[str, Any]) -> str:
-    doc_lines = []
-    for category in CATEGORIES:
-        docs = (new.get("documents") or {}).get(category, [])
-        doc_lines.append(f"- {category}: {len(docs)} מסמכים")
     body = [
         f"זוהה שינוי בתוכנית {PLAN_LABEL}.",
         "",
         "שינויים:",
         *[f"• {c}" for c in changes],
         "",
-        "מצב נוכחי:",
-        f"- סטטוס: {new.get('status') or 'לא זוהה'}",
-        f"- תאריך עדכון אחרון: {new.get('last_update') or 'לא זוהה'}",
-        *doc_lines,
+        *_current_state_lines(new),
         "",
         f"קישור: {URL}",
     ]
@@ -224,9 +181,7 @@ def format_weekly_email(state: dict[str, Any]) -> str:
     body = [
         f"סיכום שבועי עבור תוכנית {PLAN_LABEL}: לא חלו שינויים בשבוע האחרון.",
         "",
-        "מצב נוכחי:",
-        f"- סטטוס: {state.get('status') or 'לא זוהה'}",
-        f"- תאריך עדכון אחרון: {state.get('last_update') or 'לא זוהה'}",
+        *_current_state_lines(state),
         "",
         f"קישור: {URL}",
     ]
@@ -234,16 +189,24 @@ def format_weekly_email(state: dict[str, Any]) -> str:
 
 
 def send_email(subject: str, body: str) -> None:
-    host = os.environ.get("SMTP_HOST", "smtp.gmail.com")
-    port = int(os.environ.get("SMTP_PORT", "465"))
-    user = os.environ["SMTP_USER"]
-    password = os.environ["SMTP_PASSWORD"]
-    sender = os.environ.get("SMTP_FROM", user)
+    # `or` (not .get defaults): workflow secrets that are unset arrive as EMPTY
+    # strings, which would otherwise shadow the defaults and crash int()/login.
+    host = os.environ.get("SMTP_HOST") or "smtp.gmail.com"
+    port = int(os.environ.get("SMTP_PORT") or "465")
+    user = os.environ.get("SMTP_USER") or ""
+    password = os.environ.get("SMTP_PASSWORD") or ""
+    sender = os.environ.get("SMTP_FROM") or user
+    recipient = os.environ.get("MAIL_TO") or DEFAULT_RECIPIENT
+    if not user or not password:
+        raise SystemExit(
+            "SMTP_USER / SMTP_PASSWORD חסרים — הגדר repository secrets "
+            "(Settings → Secrets and variables → Actions) ואז הרץ שוב."
+        )
 
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = sender
-    msg["To"] = RECIPIENT
+    msg["To"] = recipient
     msg.set_content(body)
 
     ctx = ssl.create_default_context()
@@ -269,17 +232,23 @@ def main() -> int:
         action="store_true",
         help="Send the weekly summary email regardless of day.",
     )
+    parser.add_argument(
+        "--from-file",
+        help="Build state from a saved SV4 JSON file instead of fetching (testing).",
+    )
     args = parser.parse_args()
 
-    new_state = fetch_state()
+    if args.from_file:
+        data = json.loads(Path(args.from_file).read_text(encoding="utf-8"))
+    else:
+        data = fetch_api_payload()
+    new_state = state_from_api(data)
     old_state = load_last_state()
     changes = diff_state(old_state, new_state)
-    changed = old_state is None or any(
-        not c.startswith("ריצה ראשונה") for c in changes
-    ) and bool(changes)
+    changed = bool(changes)
 
     print("Fetched state:", json.dumps(new_state, ensure_ascii=False, indent=2))
-    print("Changes:", changes)
+    print("Changes:", json.dumps(changes, ensure_ascii=False))
 
     if args.dry_run:
         return 0
