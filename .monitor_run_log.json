@@ -1,0 +1,9 @@
+{
+  "note": "Written by the Claude Code scheduled task. Tracks whether the network-egress-blocked notification was already sent, so subsequent runs stay silent on the same recurring blocker.",
+  "network_block": {
+    "domain": "mavat.iplan.gov.il",
+    "first_seen": "2026-08-25",
+    "notified_at": "2026-08-25",
+    "note": "Egress proxy returns 403 CONNECT to mavat.iplan.gov.il. The GitHub Actions workflow (monitor.yml) runs the same script daily from GitHub-hosted runners and is unaffected."
+  }
+}
